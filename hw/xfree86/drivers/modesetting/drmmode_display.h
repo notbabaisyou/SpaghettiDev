@@ -291,8 +291,14 @@ typedef struct _msSpritePriv {
 
 extern miPointerSpriteFuncRec drmmode_sprite_funcs;
 
-Bool drmmode_is_format_supported(ScrnInfoPtr scrn, uint32_t format,
-                                 uint64_t modifier, Bool async_flip);
+typedef uint32_t drmmode_format_support;
+
+#define DRM_FORMAT_SUPPORT_SYNC  (1U << 0)
+#define DRM_FORMAT_SUPPORT_ASYNC (1U << 1)
+
+drmmode_format_support drmmode_get_format_support(ScrnInfoPtr scrn,
+                                                  uint32_t format,
+                                                  uint64_t modifier);
 int drmmode_bo_import(drmmode_ptr drmmode, drmmode_bo *bo,
                       uint32_t *fb_id);
 int drmmode_bo_destroy(drmmode_ptr drmmode, drmmode_bo *bo);

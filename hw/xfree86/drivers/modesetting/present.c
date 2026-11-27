@@ -250,6 +250,9 @@ ms_present_check_unflip(RRCrtcPtr crtc,
     int num_crtcs_on = 0;
     int i;
     struct gbm_bo *gbm;
+#ifdef GBM_BO_WITH_MODIFIERS
+    const Bool async_flip = !sync_flip;
+#endif
 
     if (!ms->drmmode.pageflip)
         return FALSE;
@@ -294,14 +297,22 @@ ms_present_check_unflip(RRCrtcPtr crtc,
     if (gbm) {
         uint32_t format;
         uint64_t modifier;
+        drmmode_format_support support;
 
         format = gbm_bo_get_format(gbm);
         modifier = gbm_bo_get_modifier(gbm);
         gbm_bo_destroy(gbm);
 
-        if (!drmmode_is_format_supported(scrn, format, modifier, !sync_flip)) {
-            if (reason)
-                *reason = PRESENT_FLIP_REASON_BUFFER_FORMAT;
+        support = drmmode_get_format_support(scrn, format, modifier);
+
+        if (!(support & (async_flip ? DRM_FORMAT_SUPPORT_ASYNC
+                                    : DRM_FORMAT_SUPPORT_SYNC))) {
+            if (reason) {
+                ms_window_update_async_flip(window, async_flip);
+                *reason = (support & DRM_FORMAT_SUPPORT_SYNC)
+                          ? PRESENT_FLIP_REASON_ASYNC_FORMAT
+                          : PRESENT_FLIP_REASON_BUFFER_FORMAT;
+            }
             return FALSE;
         }
     }
@@ -337,11 +348,8 @@ ms_present_check_flip(RRCrtcPtr crtc,
     if (ms->drmmode.pending_modeset)
         goto no_flip;
 
-    if (!ms_present_check_unflip(crtc, window, pixmap, sync_flip, reason)) {
-        if (reason && *reason == PRESENT_FLIP_REASON_BUFFER_FORMAT)
-            ms_window_update_async_flip(window, async_flip);
+    if (!ms_present_check_unflip(crtc, window, pixmap, sync_flip, reason))
         goto no_flip;
-    }
 
     ms_window_update_async_flip(window, async_flip);
 
