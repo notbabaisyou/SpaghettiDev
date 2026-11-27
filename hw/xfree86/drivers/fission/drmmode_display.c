@@ -144,12 +144,56 @@ drmmode_is_implicit_modifiers(drmmode_format_ptr iter, uint64_t modifier)
     return !iter->num_modifiers || modifier == DRM_FORMAT_MOD_INVALID;
 }
 
-Bool
-drmmode_is_format_supported(ScrnInfoPtr scrn, uint32_t format,
-                            uint64_t modifier, Bool async_flip)
+static Bool
+format_modifier_supported(drmmode_format_ptr iter, uint64_t modifier)
+{
+    int j;
+
+    if (drmmode_is_implicit_modifiers(iter, modifier))
+        return TRUE;
+
+    for (j = 0; j < iter->num_modifiers; j++)
+        if (iter->modifiers[j] == modifier)
+            return TRUE;
+
+    return FALSE;
+}
+
+static drmmode_format_support
+crtc_supports_format(drmmode_crtc_private_ptr drmmode_crtc,
+                     uint32_t format, uint64_t modifier)
+{
+    drmmode_format_support support = 0;
+    int i;
+
+    for (i = 0; i < drmmode_crtc->num_formats; i++) {
+        drmmode_format_ptr iter = &drmmode_crtc->formats[i];
+        drmmode_format_ptr async_iter = get_format(drmmode_crtc, TRUE, i);
+
+        if (iter->format == format &&
+            format_modifier_supported(iter, modifier)) {
+            support |= DRM_FORMAT_SUPPORT_SYNC;
+
+            if (!drmmode_crtc->formats_async)
+                support |= DRM_FORMAT_SUPPORT_ASYNC;
+        }
+
+        if (drmmode_crtc->formats_async &&
+            async_iter->format == format &&
+            format_modifier_supported(async_iter, modifier))
+            support |= DRM_FORMAT_SUPPORT_ASYNC;
+    }
+
+    return support;
+}
+
+drmmode_format_support
+drmmode_get_format_support(ScrnInfoPtr scrn, uint32_t format, uint64_t modifier)
 {
     xf86CrtcConfigPtr xf86_config = XF86_CRTC_CONFIG_PTR(scrn);
-    int c, i, j;
+    drmmode_format_support support =
+        DRM_FORMAT_SUPPORT_SYNC | DRM_FORMAT_SUPPORT_ASYNC;
+    int c;
 
     /* BO are imported as opaque surface, so let's pretend there is no alpha */
     format = get_opaque_format(format);
@@ -157,40 +201,14 @@ drmmode_is_format_supported(ScrnInfoPtr scrn, uint32_t format,
     for (c = 0; c < xf86_config->num_crtc; c++) {
         xf86CrtcPtr crtc = xf86_config->crtc[c];
         drmmode_crtc_private_ptr drmmode_crtc = crtc->driver_private;
-        Bool found = FALSE;
 
-        if (!crtc->enabled)
+        if (!crtc->enabled || drmmode_crtc->num_formats == 0)
             continue;
 
-        if (drmmode_crtc->num_formats == 0)
-            continue;
-
-        for (i = 0; i < drmmode_crtc->num_formats; i++) {
-            drmmode_format_ptr iter = get_format(drmmode_crtc, async_flip, i);
-
-            if (iter->format != format)
-                continue;
-
-            if (drmmode_is_implicit_modifiers(iter, modifier)) {
-                found = TRUE;
-                break;
-            }
-
-            for (j = 0; j < iter->num_modifiers; j++) {
-                if (iter->modifiers[j] == modifier) {
-                    found = TRUE;
-                    break;
-                }
-            }
-
-            break;
-        }
-
-        if (!found)
-            return FALSE;
+        support &= crtc_supports_format(drmmode_crtc, format, modifier);
     }
 
-    return TRUE;
+    return support;
 }
 
 #if defined(GBM_BO_WITH_MODIFIERS) || defined(FISSION_SOFT2D)
