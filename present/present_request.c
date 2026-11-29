@@ -273,7 +273,12 @@ proc_present_query_capabilities (ClientPtr client)
         return r;
     }
 
+#if SPAGHETTI
+    rep.capabilities =
+        present_query_capabilities(crtc) & ~PresentCapabilityMailbox;
+#else
     rep.capabilities = present_query_capabilities(crtc);
+#endif
 
     if (client->swapped) {
         swaps(&rep.sequenceNumber);

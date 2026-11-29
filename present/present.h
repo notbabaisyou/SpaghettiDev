@@ -32,6 +32,11 @@
 
 struct dri3_syncobj;
 
+#if SPAGHETTI
+/* Driver capability used only by server-side scheduling. */
+#define PresentCapabilityMailbox (1U << 31)
+#endif
+
 typedef enum {
     PRESENT_FLIP_REASON_UNKNOWN = 0,
     PRESENT_FLIP_REASON_BUFFER_FORMAT,

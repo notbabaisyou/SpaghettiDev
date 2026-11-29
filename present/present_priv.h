@@ -55,6 +55,14 @@ extern DevPrivateKeyRec present_screen_private_key;
 
 typedef struct present_fence *present_fence_ptr;
 
+#if SPAGHETTI
+typedef enum {
+    PresentMailboxNone = 0,
+    PresentMailboxQueued,
+    PresentMailboxSuperseded,
+} present_mailbox_state;
+#endif
+
 struct present_notify {
     struct xorg_list    window_list;
     WindowPtr           window;
@@ -95,6 +103,9 @@ struct present_vblank {
     uint64_t            release_point;
     int                 efd;
 #endif /* DRI3 */
+#if SPAGHETTI
+    present_mailbox_state mailbox_state;
+#endif
 };
 
 typedef struct present_screen_priv present_screen_priv_rec, *present_screen_priv_ptr;

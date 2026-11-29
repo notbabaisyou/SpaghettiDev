@@ -499,6 +499,14 @@ present_scmd_clear_window_flip(WindowPtr window)
     }
 }
 
+static inline void
+present_mailbox_skip(present_vblank_ptr vblank, uint64_t ust, uint64_t crtc_msc)
+{
+    present_vblank_scrap(vblank);
+    present_vblank_notify(vblank, ust, crtc_msc);
+    present_vblank_destroy(vblank);
+}
+
 /*
  * Once the required MSC has been reached, execute the pending request.
  *
@@ -521,6 +529,32 @@ present_execute(present_vblank_ptr vblank, uint64_t ust, uint64_t crtc_msc)
 
     if (present_execute_wait(vblank, crtc_msc))
         return;
+
+#if SPAGHETTI
+    if (vblank->mailbox_state == PresentMailboxSuperseded) {
+        present_mailbox_skip(vblank, ust, crtc_msc);
+        return;
+    }
+
+    if (vblank->mailbox_state && vblank->mode == PresentCompleteModeFlip) {
+        present_window_priv_ptr window_priv = present_window_priv(window);
+        present_vblank_ptr older, next;
+
+        xorg_list_for_each_entry_safe(older, next, &window_priv->vblank, window_list) {
+            if (!older->mailbox_state || !older->queued || older->crtc != vblank->crtc)
+                continue;
+
+            if (older->event_id >= vblank->event_id)
+                continue;
+
+            /* Waiting flips have already passed the acquire wait. */
+            if (older->flip_ready)
+                present_mailbox_skip(older, ust, crtc_msc);
+            else
+                older->mailbox_state = PresentMailboxSuperseded;
+        }
+    }
+#endif
 
     if (vblank->mode == PresentCompleteModeFlip && pixmap && window) {
         if (screen_priv->flip_pending || screen_priv->unflip_event_id) {
@@ -702,6 +736,11 @@ present_scmd_replace_queued(present_vblank_ptr vblank)
         return;
 
     xorg_list_for_each_entry_safe(vbl, tmp, &window_priv->vblank, window_list) {
+#if SPAGHETTI
+        if (vbl->mailbox_state)
+            continue;
+#endif
+
         if (!vbl->pixmap)
             continue;
 
@@ -833,7 +872,19 @@ present_scmd_pixmap(WindowPtr window,
     if (!vblank)
         return BadAlloc;
 
-    present_scmd_replace_queued(vblank);
+#if SPAGHETTI
+    const Bool mailbox_capable =
+        (present_query_capabilities(target_crtc) & PresentCapabilityMailbox) != 0;
+    const Bool untimed = !target_window_msc && !divisor;
+    const Bool full_frame = !valid && !update;
+    const Bool async_flip = vblank->mode == PresentCompleteModeFlip &&
+                            vblank->flip_type == PRESENT_TYPE_ASYNCHRONOUS;
+    const Bool mailbox = mailbox_capable && untimed && full_frame && async_flip;
+
+    vblank->mailbox_state = mailbox ? PresentMailboxQueued : PresentMailboxNone;
+    if (!mailbox)
+#endif
+        present_scmd_replace_queued(vblank);
 
     vblank->event_id = ++present_scmd_event_id;
 
