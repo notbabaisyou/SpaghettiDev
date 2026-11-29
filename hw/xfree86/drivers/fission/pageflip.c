@@ -442,8 +442,8 @@ ms_do_pageflip(ScreenPtr screen,
             continue;
 
         /*
-         * Promote this CRTC's flip to async in two cases: the flip was already
-         * requested as async (e.g. PRESENT_TYPE_ASYNC_TEARING), or this is a
+         * With TearFree disabled, use async if the flip was requested as
+         * async or if this is a
          * secondary CRTC not used for flip timing and event delivery.  In the
          * latter case, tearing may occur on the secondary output, but it
          * prevents multi-display flips from being throttled to the refresh
@@ -451,7 +451,7 @@ ms_do_pageflip(ScreenPtr screen,
          * on unsynchronised outputs.  This is especially beneficial in
          * clone-mode or mirror-mode configurations.
          */
-        if (ms->drmmode.can_async_flip &&
+        if (!ms->drmmode.tearfree && ms->drmmode.can_async_flip &&
             ms_can_promote_to_async(drmmode_crtc, async, ref_crtc_vblank_pipe))
             flags |= DRM_MODE_PAGE_FLIP_ASYNC;
 

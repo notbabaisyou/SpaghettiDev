@@ -84,7 +84,8 @@ as rotated and scaled CRTCs.
 .sp 2
 Not supported on soft2d.
 .sp 2
-TearFree does not currently mitigate against fullscreen applications.
+TearFree queues direct Present flips at vblank. For eligible full-frame
+async requests, newer ready frames can replace frames waiting to flip.
 .sp 2
 The default is
 .B on.

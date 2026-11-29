@@ -326,7 +326,7 @@ ms_present_check_flip(RRCrtcPtr crtc,
     ScreenPtr screen = window->drawable.pScreen;
     ScrnInfoPtr scrn = xf86ScreenToScrn(screen);
     modesettingPtr ms = modesettingPTR(scrn);
-    Bool async_flip = !sync_flip;
+    const Bool async_flip = !sync_flip && !ms->drmmode.tearfree;
 
     if (ms->drmmode.sprites_visible > 0)
         goto no_flip;
@@ -334,7 +334,7 @@ ms_present_check_flip(RRCrtcPtr crtc,
     if (ms->drmmode.pending_modeset)
         goto no_flip;
 
-    if (!ms_present_check_unflip(crtc, window, pixmap, sync_flip, reason)) {
+    if (!ms_present_check_unflip(crtc, window, pixmap, !async_flip, reason)) {
         if (reason && *reason == PRESENT_FLIP_REASON_BUFFER_FORMAT)
             ms_window_update_async_flip(window, async_flip);
         goto no_flip;
@@ -383,6 +383,7 @@ ms_present_flip(RRCrtcPtr crtc,
     drmmode_crtc_private_ptr drmmode_crtc = xf86_crtc->driver_private;
     struct ms_present_vblank_event *event;
     Bool ret;
+    const Bool async_scanout = !sync_flip && !ms->drmmode.tearfree;
 
     if (!ms_present_check_flip(crtc, ms->flip_window, pixmap, sync_flip, NULL))
         return FALSE;
@@ -397,7 +398,7 @@ ms_present_flip(RRCrtcPtr crtc,
     event->event_id = event_id;
     event->unflip = FALSE;
 
-    ret = ms_do_pageflip(screen, pixmap, event, drmmode_crtc->vblank_pipe, !sync_flip,
+    ret = ms_do_pageflip(screen, pixmap, event, drmmode_crtc->vblank_pipe, async_scanout,
                          ms_present_flip_handler, ms_present_flip_abort,
                          "PRESENT-flip");
     if (ret) {
@@ -513,6 +514,10 @@ ms_present_screen_init(ScreenPtr screen)
     present_screen_info_ptr info = &ms->present_info;
 
     *info = ms_present_screen_info;
+#if SPAGHETTI
+    if (ms->drmmode.tearfree)
+        info->capabilities = PresentCapabilityMailbox;
+#endif
 
     if (async_supported && ms->drmmode.glamor) {
         info->capabilities |= PresentCapabilityAsync;
