@@ -68,7 +68,13 @@ static DevPrivateKeyRec compositXScreenKey;
 static DevPrivateKeyRec compositXDamageKey;
 static Bool compositXStarting;
 #ifdef COMPOSITX_ENABLE_DEBUG
-static Bool compositXDebug;
+enum CompositXDebugMode {
+    CompositXDebugDisabled = 0,
+    CompositXDebugVisual = 1 << 0,
+    CompositXDebugLogged = 1 << 1,
+};
+
+static int compositXDebug;
 #endif
 static Bool compositXShadows;
 static Atom compositXManager;
@@ -611,7 +617,8 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
         !RegionIntersect(&flash, &flash, &cs->debugDamage))
         RegionReset(&flash, &bounds);
 
-    cs->debugFlashing = RegionNotEmpty(&flash) &&
+    cs->debugFlashing = (compositXDebug & CompositXDebugVisual) &&
+        RegionNotEmpty(&flash) &&
         SetPictureClipRegion(dest, 0, 0, &flash) == Success;
     if (cs->debugFlashing) {
         xRectangle rect = { 0, 0, target->width, target->height };
@@ -637,12 +644,13 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
     RegionEmpty(&cs->debugDamage);
 
     if (elapsed >= COMPOSITX_DEBUG_REPORT_US) {
-        LogMessage(X_INFO, "compositX: screen %d: %.1f FPS, "
-                   "%.2f ms mean repaint, %.1f%% mean damage, full-screen repaint\n",
-                   target->pScreen->myNum,
-                   (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed,
-                   cs->debugRepaintTime / (1000.0 * cs->debugFrames),
-                   cs->debugDamagedPercent / cs->debugFrames);
+        if (compositXDebug & CompositXDebugLogged)
+            LogMessage(X_INFO, "compositX: screen %d: %.1f FPS, "
+                       "%.2f ms mean repaint, %.1f%% mean damage, full-screen repaint\n",
+                       target->pScreen->myNum,
+                       (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed,
+                       cs->debugRepaintTime / (1000.0 * cs->debugFrames),
+                       cs->debugDamagedPercent / cs->debugFrames);
         cs->debugReportStart = now;
         cs->debugFrames = 0;
         cs->debugRepaintTime = 0;
@@ -750,7 +758,7 @@ compositXBlockHandler(void *data, void *timeout)
         }
 
 #ifdef COMPOSITX_ENABLE_DEBUG
-        if (compositXDebug && cs->debugFlashing) {
+        if (cs->debugFlashing) {
             CARD32 elapsed = GetTimeInMillis() - cs->debugFlashStart;
 
             if (elapsed < COMPOSITX_DEBUG_FLASH_MS) {
@@ -843,7 +851,12 @@ compositXSetup(void *module, void *opts, int *errmaj, int *errmin)
     }
 
 #ifdef COMPOSITX_ENABLE_DEBUG
-    compositXDebug = xf86SetBoolOption(opts, "Debug", FALSE);
+    compositXDebug = xf86SetIntOption(opts, "Debug", CompositXDebugDisabled);
+    if (compositXDebug & ~(CompositXDebugVisual | CompositXDebugLogged)) {
+        LogMessage(X_WARNING, "compositX: Debug must be a bitmask from %d to %d\n",
+                   CompositXDebugDisabled, CompositXDebugVisual | CompositXDebugLogged);
+        compositXDebug = CompositXDebugDisabled;
+    }
 #endif
     compositXShadows = xf86SetBoolOption(opts, "Shadows", FALSE);
     LoadExtensionList(&compositXExtension, 1, FALSE);
