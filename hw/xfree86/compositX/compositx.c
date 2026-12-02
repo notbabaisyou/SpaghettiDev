@@ -72,6 +72,8 @@ typedef struct {
     unsigned int debugFrames;
     double debugDamagedPercent;
     GCPtr debugHUDGC;
+    PicturePtr debugHUDPicture;
+    Bool debugHUDDirty;
     char debugHUD[COMPOSITX_DEBUG_HUD_LENGTH];
     CARD64 debugRepaintHistory[COMPOSITX_DEBUG_GRAPH_SAMPLES];
     unsigned int debugHistoryNext;
@@ -157,6 +159,21 @@ compositXDamageDestroy(DamagePtr damage, void *closure)
     dixSetPrivate(&window->devPrivates, &compositXDamageKey, NULL);
 }
 
+#ifdef COMPOSITX_ENABLE_DEBUG
+static void
+compositXFreeDebugHUD(CompositXScreenPtr cs)
+{
+    if (cs->debugHUDGC) {
+        FreeGC(cs->debugHUDGC, None);
+        cs->debugHUDGC = NULL;
+    }
+    if (cs->debugHUDPicture) {
+        FreePicture(cs->debugHUDPicture, None);
+        cs->debugHUDPicture = NULL;
+    }
+}
+#endif
+
 static Bool
 compositXCloseScreen(ScreenPtr screen)
 {
@@ -168,8 +185,7 @@ compositXCloseScreen(ScreenPtr screen)
 #ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug)
         RegionUninit(&cs->debugDamage);
-    if (cs->debugHUDGC)
-        FreeGC(cs->debugHUDGC, None);
+    compositXFreeDebugHUD(cs);
 #endif
 
     if (compositXShadows)
@@ -295,10 +311,7 @@ compositXStop(ScreenPtr screen, WindowPtr overlay)
         cs->frame = NULL;
     }
 #ifdef COMPOSITX_ENABLE_DEBUG
-    if (cs->debugHUDGC) {
-        FreeGC(cs->debugHUDGC, None);
-        cs->debugHUDGC = NULL;
-    }
+    compositXFreeDebugHUD(cs);
 #endif
 }
 
@@ -631,14 +644,12 @@ compositXPresent(WindowPtr overlay, PicturePtr frame)
 
 #ifdef COMPOSITX_ENABLE_DEBUG
 static void
-compositXPaintDebugGraph(CompositXScreenPtr cs, PicturePtr dest, GCPtr gc,
+compositXPaintDebugGraph(CompositXScreenPtr cs, DrawablePtr target, GCPtr gc,
                          int captionY)
 {
-    DrawablePtr target = dest->pDrawable;
-    int margin = COMPOSITX_DEBUG_HUD_MARGIN;
     int top = captionY + gc->font->info.fontDescent;
-    int width = min(COMPOSITX_DEBUG_GRAPH_WIDTH, target->width - 2 * margin);
-    int height = min(COMPOSITX_DEBUG_GRAPH_HEIGHT, target->height - top - margin);
+    int width = target->width;
+    int height = target->height - top;
     unsigned int count = cs->debugHistoryCount;
     unsigned int first = (cs->debugHistoryNext + COMPOSITX_DEBUG_GRAPH_SAMPLES -
                           count) % COMPOSITX_DEBUG_GRAPH_SAMPLES;
@@ -660,18 +671,11 @@ compositXPaintDebugGraph(CompositXScreenPtr cs, PicturePtr dest, GCPtr gc,
         unsigned int column = COMPOSITX_DEBUG_GRAPH_SAMPLES - count + i;
         CARD64 time = cs->debugRepaintHistory[(first + i) % COMPOSITX_DEBUG_GRAPH_SAMPLES];
 
-        points[i].x = margin + column * (width - 1) /
+        points[i].x = column * (width - 1) /
             (COMPOSITX_DEBUG_GRAPH_SAMPLES - 1);
         points[i].y = top + height - 1 - (double) time * (height - 1) / scale;
     }
 
-    if (dest->clientClip && SetPictureClipRegion(dest, 0, 0, NULL) != Success)
-        return;
-
-    xRectangle plot = { margin, top, width, height };
-    xRenderColor background = { .alpha = UINT16_MAX };
-
-    CompositeRects(PictOpSrc, dest, &background, 1, &plot);
     if (count == 1)
         (*gc->ops->PolyPoint) (target, gc, CoordModeOrigin, count, points);
     else
@@ -679,7 +683,7 @@ compositXPaintDebugGraph(CompositXScreenPtr cs, PicturePtr dest, GCPtr gc,
 
     snprintf(caption, sizeof(caption), "Last %u repaints | peak %.2f ms | scale 0-%.2f ms",
              count, peak / 1000.0, scale / 1000.0);
-    (*gc->ops->ImageText8) (target, gc, margin, captionY, strlen(caption), caption);
+    (*gc->ops->ImageText8) (target, gc, 0, captionY, strlen(caption), caption);
 }
 
 static void
@@ -709,13 +713,57 @@ compositXPaintDebugHUD(CompositXScreenPtr cs, PicturePtr dest)
         return;
 
     int margin = COMPOSITX_DEBUG_HUD_MARGIN;
-    int baseline = margin + gc->font->info.fontAscent;
-    int lineHeight = gc->font->info.fontAscent + gc->font->info.fontDescent;
+    int baseline = gc->font->info.fontAscent;
+    int lineHeight = baseline + gc->font->info.fontDescent;
+    int width = min(COMPOSITX_DEBUG_GRAPH_WIDTH, target->width - 2 * margin);
+    int height = min(2 * lineHeight + COMPOSITX_DEBUG_GRAPH_HEIGHT,
+                     target->height - 2 * margin);
+    PicturePtr hud = cs->debugHUDPicture;
 
-    ValidateGC(target, gc);
-    (*gc->ops->ImageText8) (target, gc, margin, baseline,
-                           strlen(cs->debugHUD), cs->debugHUD);
-    compositXPaintDebugGraph(cs, dest, gc, baseline + lineHeight);
+    if (width <= 0 || height <= 0)
+        return;
+
+    if (!hud || hud->pDrawable->width != width ||
+        hud->pDrawable->height != height || hud->pFormat != dest->pFormat) {
+        ScreenPtr screen = target->pScreen;
+        PixmapPtr pixmap = (*screen->CreatePixmap) (screen, width, height,
+                                                   target->depth, 0);
+        int error;
+
+        if (!pixmap)
+            return;
+
+        hud = CreatePicture(None, &pixmap->drawable, dest->pFormat, 0, NULL,
+                            serverClient, &error);
+        (*screen->DestroyPixmap) (pixmap);
+        if (!hud)
+            return;
+
+        if (cs->debugHUDPicture)
+            FreePicture(cs->debugHUDPicture, None);
+        cs->debugHUDPicture = hud;
+        cs->debugHUDDirty = TRUE;
+    }
+
+    /* Regenerate the cached panel only for a new report or geometry. */
+    if (cs->debugHUDDirty) {
+        DrawablePtr panel = hud->pDrawable;
+        xRectangle rect = { 0, 0, width, height };
+        xRenderColor background = { .alpha = UINT16_MAX };
+
+        CompositeRects(PictOpSrc, hud, &background, 1, &rect);
+        ValidateGC(panel, gc);
+        (*gc->ops->ImageText8) (panel, gc, 0, baseline,
+                               strlen(cs->debugHUD), cs->debugHUD);
+        compositXPaintDebugGraph(cs, panel, gc, baseline + lineHeight);
+        cs->debugHUDDirty = FALSE;
+    }
+
+    if (dest->clientClip && SetPictureClipRegion(dest, 0, 0, NULL) != Success)
+        return;
+
+    CompositePicture(PictOpSrc, hud, NULL, dest, 0, 0, 0, 0, margin, margin,
+                     width, height);
 }
 
 /* Draw over the presented picture so the saved frame stays clean. */
@@ -771,10 +819,12 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
         double meanTime = cs->debugRepaintTime / (1000.0 * cs->debugFrames);
         double meanDamage = cs->debugDamagedPercent / cs->debugFrames;
 
-        if (compositXDebug & CompositXDebugVisual)
+        if (compositXDebug & CompositXDebugVisual) {
             snprintf(cs->debugHUD, sizeof(cs->debugHUD),
                      "%.1f repaints/s | %.2f ms repaint | %.1f%% damaged",
                      rate, meanTime, meanDamage);
+            cs->debugHUDDirty = TRUE;
+        }
 
         if (compositXDebug & CompositXDebugLogged)
             LogMessage(X_INFO, "compositX: screen %d: %.1f repaints/s, "
