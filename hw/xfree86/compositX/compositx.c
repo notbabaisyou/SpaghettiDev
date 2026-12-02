@@ -11,6 +11,10 @@
 #include <X11/extensions/composite.h>
 #include <X11/extensions/shapeconst.h>
 
+#ifdef COMPOSITX_ENABLE_DEBUG
+#include <X11/fonts/fontstruct.h>
+#endif
+
 #include "compositeext.h"
 #include "damage.h"
 #include "dixstruct.h"
@@ -35,6 +39,8 @@
 #ifdef COMPOSITX_ENABLE_DEBUG
 #define COMPOSITX_DEBUG_FLASH_MS 120
 #define COMPOSITX_DEBUG_REPORT_US 1000000
+#define COMPOSITX_DEBUG_HUD_MARGIN 8
+#define COMPOSITX_DEBUG_HUD_LENGTH 96
 #endif
 
 typedef struct {
@@ -61,6 +67,8 @@ typedef struct {
     CARD64 debugRepaintTime;
     unsigned int debugFrames;
     double debugDamagedPercent;
+    GCPtr debugHUDGC;
+    char debugHUD[COMPOSITX_DEBUG_HUD_LENGTH];
 #endif
 } CompositXScreenRec, *CompositXScreenPtr;
 
@@ -150,6 +158,8 @@ compositXCloseScreen(ScreenPtr screen)
 #ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug)
         RegionUninit(&cs->debugDamage);
+    if (cs->debugHUDGC)
+        FreeGC(cs->debugHUDGC, None);
 #endif
 
     if (compositXShadows)
@@ -274,6 +284,12 @@ compositXStop(ScreenPtr screen, WindowPtr overlay)
         FreePicture(cs->frame, None);
         cs->frame = NULL;
     }
+#ifdef COMPOSITX_ENABLE_DEBUG
+    if (cs->debugHUDGC) {
+        FreeGC(cs->debugHUDGC, None);
+        cs->debugHUDGC = NULL;
+    }
+#endif
 }
 
 static void
@@ -371,6 +387,8 @@ compositXStart(ScreenPtr pScreen)
     if (compositXDebug) {
         RegionNull(&cs->debugDamage);
         cs->debugReportStart = GetTimeInMicros();
+        if (compositXDebug & CompositXDebugVisual)
+            snprintf(cs->debugHUD, sizeof(cs->debugHUD), "Collecting repaint metrics");
     }
 #endif
     if (compositXShadows && !compositXShadowInit(&cs->shadow))
@@ -601,6 +619,38 @@ compositXPresent(WindowPtr overlay, PicturePtr frame)
 }
 
 #ifdef COMPOSITX_ENABLE_DEBUG
+static void
+compositXPaintDebugHUD(CompositXScreenPtr cs, PicturePtr dest)
+{
+    DrawablePtr target = dest->pDrawable;
+
+    if (!cs->debugHUDGC) {
+        PictFormatPtr format = dest->pFormat;
+        XID white = target->pScreen->whitePixel;
+        XID pixels[2];
+        int error;
+
+        if (format->type == PictTypeDirect)
+            white = ((CARD32) format->direct.redMask << format->direct.red) |
+                ((CARD32) format->direct.greenMask << format->direct.green) |
+                ((CARD32) format->direct.blueMask << format->direct.blue);
+        pixels[0] = white;
+        pixels[1] = target->pScreen->blackPixel;
+        cs->debugHUDGC = CreateGC(target, GCForeground | GCBackground, pixels,
+                                  &error, None, serverClient);
+    }
+
+    GCPtr gc = cs->debugHUDGC;
+
+    if (!gc || !gc->font)
+        return;
+
+    ValidateGC(target, gc);
+    (*gc->ops->ImageText8) (target, gc, COMPOSITX_DEBUG_HUD_MARGIN,
+                           COMPOSITX_DEBUG_HUD_MARGIN + gc->font->info.fontAscent,
+                           strlen(cs->debugHUD), cs->debugHUD);
+}
+
 /* Draw over the presented picture so the saved frame stays clean. */
 static void
 compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
@@ -644,18 +694,27 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
     RegionEmpty(&cs->debugDamage);
 
     if (elapsed >= COMPOSITX_DEBUG_REPORT_US) {
+        double rate = (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed;
+        double meanTime = cs->debugRepaintTime / (1000.0 * cs->debugFrames);
+        double meanDamage = cs->debugDamagedPercent / cs->debugFrames;
+
+        if (compositXDebug & CompositXDebugVisual)
+            snprintf(cs->debugHUD, sizeof(cs->debugHUD),
+                     "%.1f repaints/s | %.2f ms repaint | %.1f%% damaged",
+                     rate, meanTime, meanDamage);
+
         if (compositXDebug & CompositXDebugLogged)
-            LogMessage(X_INFO, "compositX: screen %d: %.1f FPS, "
+            LogMessage(X_INFO, "compositX: screen %d: %.1f repaints/s, "
                        "%.2f ms mean repaint, %.1f%% mean damage, full-screen repaint\n",
-                       target->pScreen->myNum,
-                       (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed,
-                       cs->debugRepaintTime / (1000.0 * cs->debugFrames),
-                       cs->debugDamagedPercent / cs->debugFrames);
+                       target->pScreen->myNum, rate, meanTime, meanDamage);
         cs->debugReportStart = now;
         cs->debugFrames = 0;
         cs->debugRepaintTime = 0;
         cs->debugDamagedPercent = 0;
     }
+
+    if (compositXDebug & CompositXDebugVisual)
+        compositXPaintDebugHUD(cs, dest);
 }
 #endif
 
@@ -768,6 +827,7 @@ compositXBlockHandler(void *data, void *timeout)
                 PicturePtr dest = compositXPresent(overlay, cs->frame);
 
                 if (dest) {
+                    compositXPaintDebugHUD(cs, dest);
                     FreePicture(dest, None);
                     cs->debugFlashing = FALSE;
                 }
