@@ -80,6 +80,9 @@ enum CompositXDebugMode {
     CompositXDebugDisabled = 0,
     CompositXDebugVisual = 1 << 0,
     CompositXDebugLogged = 1 << 1,
+    CompositXDebugDamage = 1 << 2,
+    CompositXDebugMetrics = CompositXDebugVisual | CompositXDebugLogged,
+    CompositXDebugAll = CompositXDebugMetrics | CompositXDebugDamage,
 };
 
 static int compositXDebug;
@@ -386,7 +389,8 @@ compositXStart(ScreenPtr pScreen)
 #ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug) {
         RegionNull(&cs->debugDamage);
-        cs->debugReportStart = GetTimeInMicros();
+        if (compositXDebug & CompositXDebugMetrics)
+            cs->debugReportStart = GetTimeInMicros();
         if (compositXDebug & CompositXDebugVisual)
             snprintf(cs->debugHUD, sizeof(cs->debugHUD), "Collecting repaint metrics");
     }
@@ -658,7 +662,7 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
     DrawablePtr target = dest->pDrawable;
     BoxRec bounds = { 0, 0, target->width, target->height };
     RegionRec flash;
-    BoxPtr rects;
+    Bool metrics = compositXDebug & CompositXDebugMetrics;
     CARD64 area = 0;
     CARD64 now, elapsed;
 
@@ -667,7 +671,7 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
         !RegionIntersect(&flash, &flash, &cs->debugDamage))
         RegionReset(&flash, &bounds);
 
-    cs->debugFlashing = (compositXDebug & CompositXDebugVisual) &&
+    cs->debugFlashing = (compositXDebug & CompositXDebugDamage) &&
         RegionNotEmpty(&flash) &&
         SetPictureClipRegion(dest, 0, 0, &flash) == Success;
     if (cs->debugFlashing) {
@@ -678,11 +682,18 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
         cs->debugFlashStart = GetTimeInMillis();
     }
 
-    rects = RegionRects(&flash);
-    for (int i = 0; i < RegionNumRects(&flash); i++)
-        area += (CARD64) (rects[i].x2 - rects[i].x1) *
-            (rects[i].y2 - rects[i].y1);
+    if (metrics) {
+        BoxPtr rects = RegionRects(&flash);
+
+        for (int i = 0; i < RegionNumRects(&flash); i++)
+            area += (CARD64) (rects[i].x2 - rects[i].x1) *
+                (rects[i].y2 - rects[i].y1);
+    }
     RegionUninit(&flash);
+    cs->debugFullDamage = FALSE;
+    RegionEmpty(&cs->debugDamage);
+    if (!metrics)
+        return;
 
     now = GetTimeInMicros();
     elapsed = now - cs->debugReportStart;
@@ -690,8 +701,6 @@ compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
     cs->debugRepaintTime += now - start;
     cs->debugDamagedPercent += 100.0 * area /
         ((CARD64) target->width * target->height);
-    cs->debugFullDamage = FALSE;
-    RegionEmpty(&cs->debugDamage);
 
     if (elapsed >= COMPOSITX_DEBUG_REPORT_US) {
         double rate = (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed;
@@ -728,7 +737,8 @@ compositXRepaint(ScreenPtr pScreen, WindowPtr overlay)
     PicturePtr dest;
     int error;
 #ifdef COMPOSITX_ENABLE_DEBUG
-    CARD64 start = compositXDebug ? GetTimeInMicros() : 0;
+    CARD64 start = (compositXDebug & CompositXDebugMetrics) ?
+        GetTimeInMicros() : 0;
 #endif
 
     if (!format)
@@ -827,7 +837,8 @@ compositXBlockHandler(void *data, void *timeout)
                 PicturePtr dest = compositXPresent(overlay, cs->frame);
 
                 if (dest) {
-                    compositXPaintDebugHUD(cs, dest);
+                    if (compositXDebug & CompositXDebugVisual)
+                        compositXPaintDebugHUD(cs, dest);
                     FreePicture(dest, None);
                     cs->debugFlashing = FALSE;
                 }
@@ -912,9 +923,9 @@ compositXSetup(void *module, void *opts, int *errmaj, int *errmin)
 
 #ifdef COMPOSITX_ENABLE_DEBUG
     compositXDebug = xf86SetIntOption(opts, "Debug", CompositXDebugDisabled);
-    if (compositXDebug & ~(CompositXDebugVisual | CompositXDebugLogged)) {
+    if (compositXDebug & ~CompositXDebugAll) {
         LogMessage(X_WARNING, "compositX: Debug must be a bitmask from %d to %d\n",
-                   CompositXDebugDisabled, CompositXDebugVisual | CompositXDebugLogged);
+                   CompositXDebugDisabled, CompositXDebugAll);
         compositXDebug = CompositXDebugDisabled;
     }
 #endif
