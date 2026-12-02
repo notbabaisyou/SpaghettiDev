@@ -21,6 +21,7 @@
 #include "picturestr.h"
 #include "propertyst.h"
 #include "selection.h"
+#include "shadow.h"
 #include "windowstr.h"
 #include "xf86Module.h"
 #include "xf86Opt.h"
@@ -47,6 +48,7 @@ typedef struct {
     XID overlayResource;
     Bool dirty;
     PicturePtr frame;
+    CompositXShadowRec shadow;
 
     RegionRec debugDamage;
     Bool debugFullDamage;
@@ -62,8 +64,13 @@ static DevPrivateKeyRec compositXScreenKey;
 static DevPrivateKeyRec compositXDamageKey;
 static Bool compositXStarting;
 static Bool compositXDebug;
+static Bool compositXShadows;
 static Atom compositXManager;
 static Atom compositXOpacity;
+static Atom compositXShadow;
+static Atom compositXWindowType;
+static Atom compositXNormalType;
+static Atom compositXWMState;
 
 #define GetCompositXScreen(s) \
     ((CompositXScreenPtr) dixLookupPrivate(&(s)->devPrivates, &compositXScreenKey))
@@ -126,6 +133,9 @@ compositXCloseScreen(ScreenPtr screen)
 
     if (compositXDebug)
         RegionUninit(&cs->debugDamage);
+
+    if (compositXShadows)
+        compositXShadowFini(&cs->shadow);
 
     Unwrap(cs, screen, CloseScreen);
     Unwrap(cs, screen, ChangeWindowAttributes);
@@ -239,6 +249,8 @@ compositXStop(ScreenPtr screen, WindowPtr overlay)
         overlay->unhittable = FALSE;
     FreeResource(cs->overlayResource, X11_RESTYPE_NONE);
     compUnredirectSubwindows(serverClient, root, CompositeRedirectManual);
+    if (compositXShadows)
+        compositXShadowFini(&cs->shadow);
 
     if (cs->frame) {
         FreePicture(cs->frame, None);
@@ -276,8 +288,15 @@ compositXPropertyChanged(CallbackListPtr *callbacks, void *closure,
     WindowPtr window = info->win;
     ScreenPtr screen = window->drawable.pScreen;
 
-    if (info->prop->propertyName == compositXOpacity &&
-        window->parent == screen->root && window->viewable)
+    Atom atom = info->prop->propertyName;
+
+    if (!window->viewable || !window->parent)
+        return;
+
+    if ((atom == compositXOpacity && window->parent == screen->root) ||
+        (compositXShadows && (atom == compositXShadow ||
+                              atom == compositXWindowType ||
+                              atom == compositXWMState)))
         compositXInvalidate(GetCompositXScreen(screen));
 }
 
@@ -334,6 +353,10 @@ compositXStart(ScreenPtr pScreen)
         RegionNull(&cs->debugDamage);
         cs->debugReportStart = GetTimeInMicros();
     }
+    if (compositXShadows && !compositXShadowInit(&cs->shadow))
+        LogMessage(X_WARNING, "compositX: could not initialize shadows on screen %d\n",
+                   pScreen->myNum);
+
     compositXInvalidate(cs);
 
     Wrap(cs, pScreen, CloseScreen, compositXCloseScreen);
@@ -398,18 +421,69 @@ compositXPaintBackground(WindowPtr root, DrawablePtr drawable)
 }
 
 static CARD32
-compositXWindowOpacity(WindowPtr window)
+compositXCardinal(WindowPtr window, Atom atom, CARD32 value)
 {
     PropertyPtr property;
-    CARD32 opacity = UINT32_MAX;
 
-    if (dixLookupProperty(&property, window, compositXOpacity, serverClient,
+    if (dixLookupProperty(&property, window, atom, serverClient,
                           DixReadAccess) == Success &&
         property->type == XA_CARDINAL && property->format == 32 &&
         property->size == 1)
-        memcpy(&opacity, property->data, sizeof(opacity));
+        memcpy(&value, property->data, sizeof(value));
 
-    return opacity;
+    return value;
+}
+
+/* A reparenting window manager can keep the type and shadow hint on the client. */
+static int
+compositXFindManagedWindow(WindowPtr window, void *data)
+{
+    WindowPtr *client = data;
+    PropertyPtr property;
+
+    if (!window->viewable)
+        return WT_DONTWALKCHILDREN;
+
+    if (dixLookupProperty(&property, window, compositXWMState, serverClient,
+                          DixReadAccess) == Success) {
+        *client = window;
+        return WT_STOPWALKING;
+    }
+
+    return WT_WALKCHILDREN;
+}
+
+static Bool
+compositXNormalWindowType(WindowPtr window)
+{
+    PropertyPtr property;
+    CARD32 type;
+
+    if (dixLookupProperty(&property, window, compositXWindowType, serverClient,
+                          DixReadAccess) != Success ||
+        property->type != XA_ATOM || property->format != 32 || !property->size)
+        return TRUE;
+
+    memcpy(&type, property->data, sizeof(type));
+    return type == compositXNormalType;
+}
+
+static Bool
+compositXWindowHasShadow(WindowPtr window)
+{
+    WindowPtr client = window;
+
+    if (window->overrideRedirect || wBoundingShape(window) ||
+        !compositXCardinal(window, compositXShadow, TRUE) ||
+        !compositXNormalWindowType(window))
+        return FALSE;
+
+    if (window->firstChild)
+        TraverseTree(window, compositXFindManagedWindow, &client);
+
+    return client == window ||
+        (compositXCardinal(client, compositXShadow, TRUE) &&
+         compositXNormalWindowType(client));
 }
 
 static Bool
@@ -435,7 +509,7 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
         dixSetPrivate(&window->devPrivates, &compositXDamageKey, damage);
     }
 
-    opacity = compositXWindowOpacity(window);
+    opacity = compositXCardinal(window, compositXOpacity, UINT32_MAX);
     if (!format || !opacity)
         return TRUE;
 
@@ -452,6 +526,15 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
             FreePicture(source, None);
             return FALSE;
         }
+    }
+
+    if (compositXShadows && opacity == UINT32_MAX &&
+        !format->direct.alphaMask) {
+        const CompositXShadowRec *shadow = &GetCompositXScreen(pScreen)->shadow;
+
+        if (shadow->pictures[CompositXShadowCorner] &&
+            compositXWindowHasShadow(window))
+            compositXPaintShadow(shadow, pixmap, frame);
     }
 
     if (wBoundingShape(window))
@@ -676,6 +759,19 @@ compositXInit(void)
     compositXManager = MakeAtom("MANAGER", strlen("MANAGER"), TRUE);
     compositXOpacity = MakeAtom("_NET_WM_WINDOW_OPACITY",
                                 strlen("_NET_WM_WINDOW_OPACITY"), TRUE);
+    if (compositXShadows) {
+        compositXShadow = MakeAtom("_COMPOSITX_SHADOW",
+                                   strlen("_COMPOSITX_SHADOW"), TRUE);
+        compositXWindowType = MakeAtom("_NET_WM_WINDOW_TYPE",
+                                       strlen("_NET_WM_WINDOW_TYPE"), TRUE);
+        compositXNormalType = MakeAtom("_NET_WM_WINDOW_TYPE_NORMAL",
+                                       strlen("_NET_WM_WINDOW_TYPE_NORMAL"), TRUE);
+        compositXWMState = MakeAtom("WM_STATE", strlen("WM_STATE"), TRUE);
+        if (!compositXShadow || !compositXWindowType || !compositXNormalType ||
+            !compositXWMState)
+            return;
+    }
+
     if (!compositXManager || !compositXOpacity ||
         !AddCallback(&PropertyStateCallback, compositXPropertyChanged, NULL))
         return;
@@ -712,6 +808,7 @@ compositXSetup(void *module, void *opts, int *errmaj, int *errmin)
     }
 
     compositXDebug = xf86SetBoolOption(opts, "Debug", FALSE);
+    compositXShadows = xf86SetBoolOption(opts, "Shadows", FALSE);
     LoadExtensionList(&compositXExtension, 1, FALSE);
     setupDone = TRUE;
     return module;

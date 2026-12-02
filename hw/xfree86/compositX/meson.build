@@ -1,6 +1,6 @@
 shared_module(
     'compositx',
-    'compositx.c',
+    ['compositx.c', 'shadow.c'],
 
     include_directories: [inc, xorg_inc],
     c_args: xorg_c_args,
