@@ -444,7 +444,8 @@ compositXFindManagedWindow(WindowPtr window, void *data)
     if (!window->viewable)
         return WT_DONTWALKCHILDREN;
 
-    if (dixLookupProperty(&property, window, compositXWMState, serverClient,
+    if (!window->overrideRedirect &&
+        dixLookupProperty(&property, window, compositXWMState, serverClient,
                           DixReadAccess) == Success) {
         *client = window;
         return WT_STOPWALKING;
@@ -473,7 +474,7 @@ compositXWindowHasShadow(WindowPtr window)
 {
     WindowPtr client = window;
 
-    if (window->overrideRedirect || wBoundingShape(window) ||
+    if (wBoundingShape(window) ||
         !compositXCardinal(window, compositXShadow, TRUE) ||
         !compositXNormalWindowType(window))
         return FALSE;
@@ -481,9 +482,11 @@ compositXWindowHasShadow(WindowPtr window)
     if (window->firstChild)
         TraverseTree(window, compositXFindManagedWindow, &client);
 
-    return client == window ||
-        (compositXCardinal(client, compositXShadow, TRUE) &&
-         compositXNormalWindowType(client));
+    if (client == window)
+        return !window->overrideRedirect;
+
+    return compositXCardinal(client, compositXShadow, TRUE) &&
+        compositXNormalWindowType(client);
 }
 
 static Bool
