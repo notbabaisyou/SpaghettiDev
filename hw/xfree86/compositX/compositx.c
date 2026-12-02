@@ -7,9 +7,9 @@
 #include <dix-config.h>
 #endif
 
-#include <X11/extensions/shapeconst.h>
-
+#include <X11/Xatom.h>
 #include <X11/extensions/composite.h>
+#include <X11/extensions/shapeconst.h>
 
 #include "compositeext.h"
 #include "damage.h"
@@ -19,6 +19,7 @@
 #include "globals.h"
 #include "os.h"
 #include "picturestr.h"
+#include "propertyst.h"
 #include "selection.h"
 #include "windowstr.h"
 #include "xf86Module.h"
@@ -49,6 +50,7 @@ static DevPrivateKeyRec compositXScreenKey;
 static DevPrivateKeyRec compositXDamageKey;
 static Bool compositXStarting;
 static Atom compositXManager;
+static Atom compositXOpacity;
 
 #define GetCompositXScreen(s) \
     ((CompositXScreenPtr) dixLookupPrivate(&(s)->devPrivates, &compositXScreenKey))
@@ -227,6 +229,19 @@ compositXSelectionChanged(CallbackListPtr *callbacks, void *closure,
     }
 }
 
+static void
+compositXPropertyChanged(CallbackListPtr *callbacks, void *closure,
+                         void *data)
+{
+    PropertyStateRec *info = data;
+    WindowPtr window = info->win;
+    ScreenPtr screen = window->drawable.pScreen;
+
+    if (info->prop->propertyName == compositXOpacity &&
+        window->parent == screen->root && window->viewable)
+        GetCompositXScreen(screen)->dirty = TRUE;
+}
+
 static Bool
 compositXStart(ScreenPtr pScreen)
 {
@@ -339,13 +354,29 @@ compositXPaintBackground(WindowPtr root, DrawablePtr drawable)
     return status == Success;
 }
 
+static CARD32
+compositXWindowOpacity(WindowPtr window)
+{
+    PropertyPtr property;
+    CARD32 opacity = UINT32_MAX;
+
+    if (dixLookupProperty(&property, window, compositXOpacity, serverClient,
+                          DixReadAccess) == Success &&
+        property->type == XA_CARDINAL && property->format == 32 &&
+        property->size == 1)
+        memcpy(&opacity, property->data, sizeof(opacity));
+
+    return opacity;
+}
+
 static Bool
 compositXPaintWindow(WindowPtr window, PicturePtr frame)
 {
     ScreenPtr pScreen = window->drawable.pScreen;
     PictFormatPtr format = PictureWindowFormat(window);
     PixmapPtr pixmap = (*pScreen->GetWindowPixmap) (window);
-    PicturePtr source;
+    PicturePtr source, mask = NULL;
+    CARD32 opacity;
     int error;
 
     if (!dixGetPrivate(&window->devPrivates, &compositXDamageKey)) {
@@ -360,7 +391,8 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
         dixSetPrivate(&window->devPrivates, &compositXDamageKey, damage);
     }
 
-    if (!format)
+    opacity = compositXWindowOpacity(window);
+    if (!format || !opacity)
         return TRUE;
 
     source = CreatePicture(None, &pixmap->drawable, format, 0, NULL,
@@ -368,16 +400,29 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
     if (!source)
         return FALSE;
 
+    if (opacity != UINT32_MAX) {
+        xRenderColor color = { .alpha = opacity >> 16 };
+
+        mask = CreateSolidPicture(None, &color, &error);
+        if (!mask) {
+            FreePicture(source, None);
+            return FALSE;
+        }
+    }
+
     if (wBoundingShape(window))
         error = SetPictureClipRegion(frame, 0, 0, &window->borderSize);
 
     if (error == Success)
-        CompositePicture(format->direct.alphaMask ? PictOpOver : PictOpSrc,
-                         source, NULL, frame, 0, 0, 0, 0,
+        CompositePicture(mask || format->direct.alphaMask ?
+                         PictOpOver : PictOpSrc,
+                         source, mask, frame, 0, 0, 0, 0,
                          pixmap->screen_x, pixmap->screen_y,
                          pixmap->drawable.width, pixmap->drawable.height);
 
     FreePicture(source, None);
+    if (mask)
+        FreePicture(mask, None);
     if (wBoundingShape(window))
         SetPictureClipRegion(frame, 0, 0, NULL);
     return error == Success;
@@ -498,16 +543,25 @@ compositXInit(void)
     }
 
     compositXManager = MakeAtom("MANAGER", strlen("MANAGER"), TRUE);
-    if (!compositXManager ||
-        !AddCallback(&SelectionCallback, compositXSelectionChanged, NULL))
+    compositXOpacity = MakeAtom("_NET_WM_WINDOW_OPACITY",
+                                strlen("_NET_WM_WINDOW_OPACITY"), TRUE);
+    if (!compositXManager || !compositXOpacity ||
+        !AddCallback(&PropertyStateCallback, compositXPropertyChanged, NULL))
         return;
+
+    if (!AddCallback(&SelectionCallback, compositXSelectionChanged, NULL))
+        goto fail_property;
 
     if (!RegisterBlockAndWakeupHandlers(compositXBlockHandler,
                                         compositXWakeupHandler, NULL)) {
         DeleteCallback(&SelectionCallback, compositXSelectionChanged, NULL);
-        return;
+        goto fail_property;
     }
     compositXStarting = TRUE;
+    return;
+
+fail_property:
+    DeleteCallback(&PropertyStateCallback, compositXPropertyChanged, NULL);
 }
 
 static const ExtensionModule compositXExtension = {
