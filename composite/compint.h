@@ -206,14 +206,8 @@ void
 int
  compUnredirectWindow(ClientPtr pClient, WindowPtr pWin, int update);
 
-int
- compRedirectSubwindows(ClientPtr pClient, WindowPtr pWin, int update);
-
 void
  compFreeClientSubwindows(WindowPtr pWin, XID id);
-
-int
- compUnredirectSubwindows(ClientPtr pClient, WindowPtr pWin, int update);
 
 int
  compRedirectOneSubwindow(WindowPtr pParent, WindowPtr pWin);

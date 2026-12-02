@@ -278,47 +278,22 @@ ProcCompositeGetOverlayWindow(ClientPtr client)
 {
     REQUEST(xCompositeGetOverlayWindowReq);
     xCompositeGetOverlayWindowReply rep;
-    WindowPtr pWin;
-    ScreenPtr pScreen;
-    CompScreenPtr cs;
-    CompOverlayClientPtr pOc;
+    WindowPtr pWin, pOverlay;
     int rc;
 
     REQUEST_SIZE_MATCH(xCompositeGetOverlayWindowReq);
     VERIFY_WINDOW(pWin, stuff->window, client, DixGetAttrAccess);
-    pScreen = pWin->drawable.pScreen;
 
-    /*
-     * Create an OverlayClient structure to mark this client's
-     * interest in the overlay window
-     */
-    pOc = compCreateOverlayClient(pScreen, client);
-    if (pOc == NULL)
-        return BadAlloc;
-
-    /*
-     * Make sure the overlay window exists
-     */
-    cs = GetCompScreen(pScreen);
-    if (cs->pOverlayWin == NULL)
-        if (!compCreateOverlayWindow(pScreen)) {
-            FreeResource(pOc->resource, X11_RESTYPE_NONE);
-            return BadAlloc;
-        }
-
-    rc = XaceHookResourceAccess(client, cs->pOverlayWin->drawable.id,
-                  X11_RESTYPE_WINDOW, cs->pOverlayWin, X11_RESTYPE_NONE,
-                  NULL, DixGetAttrAccess);
-    if (rc != Success) {
-        FreeResource(pOc->resource, X11_RESTYPE_NONE);
+    rc = CompositeAcquireOverlayWindow(pWin->drawable.pScreen, client,
+                                       &pOverlay, NULL);
+    if (rc != Success)
         return rc;
-    }
 
     rep = (xCompositeGetOverlayWindowReply) {
         .type = X_Reply,
         .sequenceNumber = client->sequence,
         .length = 0,
-        .overlayWin = cs->pOverlayWin->drawable.id
+        .overlayWin = pOverlay->drawable.id
     };
 
     if (client->swapped) {

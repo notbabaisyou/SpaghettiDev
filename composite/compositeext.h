@@ -45,4 +45,14 @@ Bool CompositeIsImplicitRedirectException(ScreenPtr pScreen,
                                           XID parentVisual, XID winVisual);
 extern _X_EXPORT RESTYPE CompositeClientWindowType;
 
+extern _X_EXPORT int compRedirectSubwindows(ClientPtr pClient, WindowPtr pWin,
+                                            int update);
+extern _X_EXPORT int compUnredirectSubwindows(ClientPtr pClient, WindowPtr pWin,
+                                              int update);
+
+extern _X_EXPORT int CompositeAcquireOverlayWindow(ScreenPtr pScreen,
+                                                    ClientPtr pClient,
+                                                    WindowPtr *pOverlay,
+                                                    XID *pResource);
+
 #endif                          /* _COMPOSITEEXT_H_ */

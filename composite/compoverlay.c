@@ -171,3 +171,42 @@ compDestroyOverlayWindow(ScreenPtr pScreen)
     cs->pOverlayWin = NullWindow;
     FreeResource(cs->overlayWid, X11_RESTYPE_NONE);
 }
+
+/* The returned resource keeps the overlay alive until the caller releases it. */
+int
+CompositeAcquireOverlayWindow(ScreenPtr pScreen, ClientPtr pClient,
+                              WindowPtr *pOverlay, XID *pResource)
+{
+    CompScreenPtr cs;
+    CompOverlayClientPtr pOc;
+    int rc;
+
+    if (!dixPrivateKeyRegistered(CompScreenPrivateKey))
+        return BadMatch;
+
+    cs = GetCompScreen(pScreen);
+    if (!cs)
+        return BadMatch;
+
+    pOc = compCreateOverlayClient(pScreen, pClient);
+    if (!pOc)
+        return BadAlloc;
+
+    if (cs->pOverlayWin || compCreateOverlayWindow(pScreen)) {
+        rc = XaceHookResourceAccess(pClient, cs->pOverlayWin->drawable.id,
+                                    X11_RESTYPE_WINDOW, cs->pOverlayWin,
+                                    X11_RESTYPE_NONE, NULL, DixGetAttrAccess);
+        if (rc == Success) {
+            *pOverlay = cs->pOverlayWin;
+            if (pResource)
+                *pResource = pOc->resource;
+            return Success;
+        }
+    }
+    else {
+        rc = BadAlloc;
+    }
+
+    FreeResource(pOc->resource, X11_RESTYPE_NONE);
+    return rc;
+}
