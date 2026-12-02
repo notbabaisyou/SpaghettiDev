@@ -32,8 +32,10 @@
 
 /* Retry a frame if an intermediate allocation fails. */
 #define COMPOSITX_RETRY_DELAY 100
+#ifdef COMPOSITX_ENABLE_DEBUG
 #define COMPOSITX_DEBUG_FLASH_MS 120
 #define COMPOSITX_DEBUG_REPORT_US 1000000
+#endif
 
 typedef struct {
     CloseScreenProcPtr CloseScreen;
@@ -50,6 +52,7 @@ typedef struct {
     PicturePtr frame;
     CompositXShadowRec shadow;
 
+#ifdef COMPOSITX_ENABLE_DEBUG
     RegionRec debugDamage;
     Bool debugFullDamage;
     Bool debugFlashing;
@@ -58,12 +61,15 @@ typedef struct {
     CARD64 debugRepaintTime;
     unsigned int debugFrames;
     double debugDamagedPercent;
+#endif
 } CompositXScreenRec, *CompositXScreenPtr;
 
 static DevPrivateKeyRec compositXScreenKey;
 static DevPrivateKeyRec compositXDamageKey;
 static Bool compositXStarting;
+#ifdef COMPOSITX_ENABLE_DEBUG
 static Bool compositXDebug;
+#endif
 static Bool compositXShadows;
 static Atom compositXManager;
 static Atom compositXOpacity;
@@ -86,8 +92,10 @@ static void
 compositXInvalidate(CompositXScreenPtr cs)
 {
     cs->dirty = TRUE;
+#ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug)
         cs->debugFullDamage = TRUE;
+#endif
 }
 
 static void
@@ -97,6 +105,7 @@ compositXDamageReport(DamagePtr damage, RegionPtr region, void *closure)
     CompositXScreenPtr cs = GetCompositXScreen(window->drawable.pScreen);
 
     cs->dirty = TRUE;
+#ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug && !cs->debugFullDamage) {
         RegionRec screenDamage;
 
@@ -112,6 +121,7 @@ compositXDamageReport(DamagePtr damage, RegionPtr region, void *closure)
 
         RegionUninit(&screenDamage);
     }
+#endif
     DamageEmpty(damage);
 }
 
@@ -131,8 +141,10 @@ compositXCloseScreen(ScreenPtr screen)
     if (cs->frame)
         FreePicture(cs->frame, None);
 
+#ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug)
         RegionUninit(&cs->debugDamage);
+#endif
 
     if (compositXShadows)
         compositXShadowFini(&cs->shadow);
@@ -349,10 +361,12 @@ compositXStart(ScreenPtr pScreen)
     (*pScreen->SetShape) (overlay, ShapeInput);
     SendShapeNotify(overlay, ShapeInput);
     cs->overlay = overlay->drawable.id;
+#ifdef COMPOSITX_ENABLE_DEBUG
     if (compositXDebug) {
         RegionNull(&cs->debugDamage);
         cs->debugReportStart = GetTimeInMicros();
     }
+#endif
     if (compositXShadows && !compositXShadowInit(&cs->shadow))
         LogMessage(X_WARNING, "compositX: could not initialize shadows on screen %d\n",
                    pScreen->myNum);
@@ -500,11 +514,15 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
     int error;
 
     if (!dixGetPrivate(&window->devPrivates, &compositXDamageKey)) {
-        DamagePtr damage = DamageCreate(compositXDamageReport,
-                                        compositXDamageDestroy,
-                                        compositXDebug ? DamageReportRawRegion :
-                                        DamageReportNonEmpty, TRUE,
-                                        pScreen, window);
+        DamageReportLevel level = DamageReportNonEmpty;
+        DamagePtr damage;
+
+#ifdef COMPOSITX_ENABLE_DEBUG
+        if (compositXDebug)
+            level = DamageReportRawRegion;
+#endif
+        damage = DamageCreate(compositXDamageReport, compositXDamageDestroy,
+                              level, TRUE, pScreen, window);
         if (!damage)
             return FALSE;
 
@@ -558,9 +576,8 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
     return error == Success;
 }
 
-/* The saved frame contains only the scene, so clearing a flash needs one copy. */
-static Bool
-compositXPresent(WindowPtr overlay, PicturePtr frame, RegionPtr flash)
+static PicturePtr
+compositXPresent(WindowPtr overlay, PicturePtr frame)
 {
     DrawablePtr target = &overlay->drawable;
     PicturePtr dest;
@@ -569,73 +586,69 @@ compositXPresent(WindowPtr overlay, PicturePtr frame, RegionPtr flash)
     dest = CreatePicture(None, target, frame->pFormat, 0, NULL,
                          serverClient, &error);
     if (!dest)
-        return FALSE;
+        return NULL;
 
     CompositePicture(PictOpSrc, frame, NULL, dest, 0, 0, 0, 0, 0, 0,
                      target->width, target->height);
-
-    if (flash && RegionNotEmpty(flash) &&
-        SetPictureClipRegion(dest, 0, 0, flash) == Success) {
-        xRectangle rect = { 0, 0, target->width, target->height };
-        xRenderColor tint = { .red = 0x5000, .green = 0x3000, .alpha = 0x5000 };
-
-        CompositeRects(PictOpOver, dest, &tint, 1, &rect);
-    }
-
-    FreePicture(dest, None);
-    return TRUE;
+    return dest;
 }
 
-static Bool
-compositXDebugPresent(CompositXScreenPtr cs, WindowPtr overlay, CARD64 start)
+#ifdef COMPOSITX_ENABLE_DEBUG
+/* Draw over the presented picture so the saved frame stays clean. */
+static void
+compositXDebugPresent(CompositXScreenPtr cs, PicturePtr dest, CARD64 start)
 {
-    DrawablePtr target = &overlay->drawable;
+    DrawablePtr target = dest->pDrawable;
     BoxRec bounds = { 0, 0, target->width, target->height };
     RegionRec flash;
-    Bool painted;
+    BoxPtr rects;
+    CARD64 area = 0;
+    CARD64 now, elapsed;
 
     RegionInit(&flash, &bounds, 1);
     if (!cs->debugFullDamage &&
         !RegionIntersect(&flash, &flash, &cs->debugDamage))
         RegionReset(&flash, &bounds);
 
-    painted = compositXPresent(overlay, cs->frame, &flash);
-    if (painted) {
-        BoxPtr rects = RegionRects(&flash);
-        CARD64 area = 0;
-        CARD64 now = GetTimeInMicros();
-        CARD64 elapsed = now - cs->debugReportStart;
+    cs->debugFlashing = RegionNotEmpty(&flash) &&
+        SetPictureClipRegion(dest, 0, 0, &flash) == Success;
+    if (cs->debugFlashing) {
+        xRectangle rect = { 0, 0, target->width, target->height };
+        xRenderColor tint = { .red = 0x5000, .green = 0x3000, .alpha = 0x5000 };
 
-        for (int i = 0; i < RegionNumRects(&flash); i++)
-            area += (CARD64) (rects[i].x2 - rects[i].x1) *
-                (rects[i].y2 - rects[i].y1);
-
-        cs->debugFrames++;
-        cs->debugRepaintTime += now - start;
-        cs->debugDamagedPercent += 100.0 * area /
-            ((CARD64) target->width * target->height);
-        cs->debugFlashing = RegionNotEmpty(&flash);
+        CompositeRects(PictOpOver, dest, &tint, 1, &rect);
         cs->debugFlashStart = GetTimeInMillis();
-        cs->debugFullDamage = FALSE;
-        RegionEmpty(&cs->debugDamage);
-
-        if (elapsed >= COMPOSITX_DEBUG_REPORT_US) {
-            LogMessage(X_INFO, "compositX: screen %d: %.1f FPS, "
-                       "%.2f ms mean repaint, %.1f%% mean damage, full-screen repaint\n",
-                       target->pScreen->myNum,
-                       (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed,
-                       cs->debugRepaintTime / (1000.0 * cs->debugFrames),
-                       cs->debugDamagedPercent / cs->debugFrames);
-            cs->debugReportStart = now;
-            cs->debugFrames = 0;
-            cs->debugRepaintTime = 0;
-            cs->debugDamagedPercent = 0;
-        }
     }
 
+    rects = RegionRects(&flash);
+    for (int i = 0; i < RegionNumRects(&flash); i++)
+        area += (CARD64) (rects[i].x2 - rects[i].x1) *
+            (rects[i].y2 - rects[i].y1);
     RegionUninit(&flash);
-    return painted;
+
+    now = GetTimeInMicros();
+    elapsed = now - cs->debugReportStart;
+    cs->debugFrames++;
+    cs->debugRepaintTime += now - start;
+    cs->debugDamagedPercent += 100.0 * area /
+        ((CARD64) target->width * target->height);
+    cs->debugFullDamage = FALSE;
+    RegionEmpty(&cs->debugDamage);
+
+    if (elapsed >= COMPOSITX_DEBUG_REPORT_US) {
+        LogMessage(X_INFO, "compositX: screen %d: %.1f FPS, "
+                   "%.2f ms mean repaint, %.1f%% mean damage, full-screen repaint\n",
+                   target->pScreen->myNum,
+                   (double) cs->debugFrames * COMPOSITX_DEBUG_REPORT_US / elapsed,
+                   cs->debugRepaintTime / (1000.0 * cs->debugFrames),
+                   cs->debugDamagedPercent / cs->debugFrames);
+        cs->debugReportStart = now;
+        cs->debugFrames = 0;
+        cs->debugRepaintTime = 0;
+        cs->debugDamagedPercent = 0;
+    }
 }
+#endif
 
 static Bool
 compositXRepaint(ScreenPtr pScreen, WindowPtr overlay)
@@ -644,8 +657,11 @@ compositXRepaint(ScreenPtr pScreen, WindowPtr overlay)
     DrawablePtr target = &overlay->drawable;
     PictFormatPtr format = PictureWindowFormat(overlay);
     PicturePtr frame = cs->frame;
-    CARD64 start = compositXDebug ? GetTimeInMicros() : 0;
+    PicturePtr dest;
     int error;
+#ifdef COMPOSITX_ENABLE_DEBUG
+    CARD64 start = compositXDebug ? GetTimeInMicros() : 0;
+#endif
 
     if (!format)
         return FALSE;
@@ -679,10 +695,16 @@ compositXRepaint(ScreenPtr pScreen, WindowPtr overlay)
             return FALSE;
     }
 
-    if (compositXDebug)
-        return compositXDebugPresent(cs, overlay, start);
+    dest = compositXPresent(overlay, frame);
+    if (!dest)
+        return FALSE;
 
-    return compositXPresent(overlay, frame, NULL);
+#ifdef COMPOSITX_ENABLE_DEBUG
+    if (compositXDebug)
+        compositXDebugPresent(cs, dest, start);
+#endif
+    FreePicture(dest, None);
+    return TRUE;
 }
 
 static void
@@ -726,16 +748,25 @@ compositXBlockHandler(void *data, void *timeout)
             }
         }
 
+#ifdef COMPOSITX_ENABLE_DEBUG
         if (compositXDebug && cs->debugFlashing) {
             CARD32 elapsed = GetTimeInMillis() - cs->debugFlashStart;
 
-            if (elapsed < COMPOSITX_DEBUG_FLASH_MS)
+            if (elapsed < COMPOSITX_DEBUG_FLASH_MS) {
                 AdjustWaitForDelay(timeout, COMPOSITX_DEBUG_FLASH_MS - elapsed);
-            else if (compositXPresent(overlay, cs->frame, NULL))
-                cs->debugFlashing = FALSE;
-            else
-                AdjustWaitForDelay(timeout, COMPOSITX_RETRY_DELAY);
+            }
+            else {
+                PicturePtr dest = compositXPresent(overlay, cs->frame);
+
+                if (dest) {
+                    FreePicture(dest, None);
+                    cs->debugFlashing = FALSE;
+                }
+                else
+                    AdjustWaitForDelay(timeout, COMPOSITX_RETRY_DELAY);
+            }
         }
+#endif
     }
 }
 
@@ -810,7 +841,9 @@ compositXSetup(void *module, void *opts, int *errmaj, int *errmin)
         return NULL;
     }
 
+#ifdef COMPOSITX_ENABLE_DEBUG
     compositXDebug = xf86SetBoolOption(opts, "Debug", FALSE);
+#endif
     compositXShadows = xf86SetBoolOption(opts, "Shadows", FALSE);
     LoadExtensionList(&compositXExtension, 1, FALSE);
     setupDone = TRUE;
