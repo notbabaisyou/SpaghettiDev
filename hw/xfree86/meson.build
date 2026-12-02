@@ -115,6 +115,7 @@ xorg_server = executable(
 
 # subdirs for modules loadable by Xorg
 subdir('dixmods')
+subdir('compositX')
 subdir('exa')
 subdir('fbdevhw')
 if build_glamor
