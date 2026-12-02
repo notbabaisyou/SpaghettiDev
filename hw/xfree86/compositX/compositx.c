@@ -264,7 +264,7 @@ compositXStart(ScreenPtr pScreen)
                                       &cs->overlayResource) != Success)
         return FALSE;
 
-    if (!MakeWindowOptional(overlay))
+    if (!PictureWindowFormat(overlay) || !MakeWindowOptional(overlay))
         goto fail_overlay;
     input = RegionCreate(NULL, 0);
     if (RegionBroken(input)) {
