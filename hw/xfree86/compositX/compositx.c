@@ -81,8 +81,12 @@ typedef struct {
 #endif
 } CompositXScreenRec, *CompositXScreenPtr;
 
+typedef struct {
+    DamagePtr damage;
+} CompositXWindowRec, *CompositXWindowPtr;
+
 static DevPrivateKeyRec compositXScreenKey;
-static DevPrivateKeyRec compositXDamageKey;
+static DevPrivateKeyRec compositXWindowKey;
 static Bool compositXStarting;
 #ifdef COMPOSITX_ENABLE_DEBUG
 enum CompositXDebugMode {
@@ -106,6 +110,9 @@ static Atom compositXWMState;
 
 #define GetCompositXScreen(s) \
     ((CompositXScreenPtr) dixLookupPrivate(&(s)->devPrivates, &compositXScreenKey))
+
+#define GetCompositXWindow(w) \
+    ((CompositXWindowPtr) dixLookupPrivate(&(w)->devPrivates, &compositXWindowKey))
 
 #define Wrap(priv, screen, hook, callback) do { \
     (priv)->hook = (screen)->hook;              \
@@ -156,7 +163,7 @@ compositXDamageDestroy(DamagePtr damage, void *closure)
 {
     WindowPtr window = closure;
 
-    dixSetPrivate(&window->devPrivates, &compositXDamageKey, NULL);
+    GetCompositXWindow(window)->damage = NULL;
 }
 
 #ifdef COMPOSITX_ENABLE_DEBUG
@@ -269,7 +276,7 @@ compositXUnrealizeWindow(WindowPtr window)
 {
     ScreenPtr screen = window->drawable.pScreen;
     CompositXScreenPtr cs = GetCompositXScreen(screen);
-    DamagePtr damage = dixGetPrivate(&window->devPrivates, &compositXDamageKey);
+    DamagePtr damage = GetCompositXWindow(window)->damage;
     Bool ret;
 
     /* Unregister before Composite switches the window back to its parent's pixmap. */
@@ -293,7 +300,7 @@ compositXStop(ScreenPtr screen, WindowPtr overlay)
 
     cs->overlay = None;
     for (WindowPtr window = root->firstChild; window; window = window->nextSib) {
-        DamagePtr damage = dixGetPrivate(&window->devPrivates, &compositXDamageKey);
+        DamagePtr damage = GetCompositXWindow(window)->damage;
 
         if (damage)
             DamageDestroy(damage);
@@ -561,7 +568,7 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
     CARD32 opacity;
     int error;
 
-    if (!dixGetPrivate(&window->devPrivates, &compositXDamageKey)) {
+    if (!GetCompositXWindow(window)->damage) {
         DamageReportLevel level = DamageReportNonEmpty;
         DamagePtr damage;
 
@@ -575,7 +582,7 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
             return FALSE;
 
         DamageRegister(&window->drawable, damage);
-        dixSetPrivate(&window->devPrivates, &compositXDamageKey, damage);
+        GetCompositXWindow(window)->damage = damage;
     }
 
     opacity = compositXCardinal(window, compositXOpacity, UINT32_MAX);
@@ -984,7 +991,8 @@ compositXInit(void)
 
     if (!dixRegisterPrivateKey(&compositXScreenKey, PRIVATE_SCREEN,
                                sizeof(CompositXScreenRec)) ||
-        !dixRegisterPrivateKey(&compositXDamageKey, PRIVATE_WINDOW, 0)) {
+        !dixRegisterPrivateKey(&compositXWindowKey, PRIVATE_WINDOW,
+                               sizeof(CompositXWindowRec))) {
         LogMessage(X_WARNING, "compositX: could not register private keys\n");
         return;
     }
