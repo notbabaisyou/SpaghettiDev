@@ -59,11 +59,11 @@ fail:
 }
 
 void
-compositXPaintShadow(const CompositXShadowRec *shadow, PixmapPtr window,
+compositXPaintShadow(const CompositXShadowRec *shadow, const BoxRec *bounds,
                      PicturePtr frame)
 {
-    int x1 = window->screen_x, y1 = window->screen_y;
-    int x2 = x1 + window->drawable.width, y2 = y1 + window->drawable.height;
+    int x1 = bounds->x1, y1 = bounds->y1;
+    int x2 = bounds->x2, y2 = bounds->y2;
     int left = x1 - SHADOW_RADIUS, right = x2 + SHADOW_RADIUS;
     int top = y1 - SHADOW_RADIUS, bottom = y2 + SHADOW_RADIUS;
     const struct {

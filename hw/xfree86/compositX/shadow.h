@@ -23,7 +23,7 @@ typedef struct {
 
 Bool compositXShadowInit(CompositXShadowRec *shadow);
 void compositXShadowFini(CompositXShadowRec *shadow);
-void compositXPaintShadow(const CompositXShadowRec *shadow, PixmapPtr window,
+void compositXPaintShadow(const CompositXShadowRec *shadow, const BoxRec *bounds,
                           PicturePtr frame);
 
 #endif

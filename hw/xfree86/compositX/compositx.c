@@ -488,7 +488,7 @@ compositXWindowHasShadow(WindowPtr window)
 {
     WindowPtr client = window;
 
-    if (wBoundingShape(window) ||
+    if (RegionNumRects(&window->borderSize) != 1 ||
         !compositXCardinal(window, compositXShadow, TRUE) ||
         !compositXNormalWindowType(window))
         return FALSE;
@@ -555,7 +555,8 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
 
         if (shadow->pictures[CompositXShadowCorner] &&
             compositXWindowHasShadow(window))
-            compositXPaintShadow(shadow, pixmap, frame);
+            compositXPaintShadow(shadow, RegionExtents(&window->borderSize),
+                                 frame);
     }
 
     if (wBoundingShape(window))
