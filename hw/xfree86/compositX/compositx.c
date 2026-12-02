@@ -83,6 +83,10 @@ typedef struct {
 
 typedef struct {
     DamagePtr damage;
+    PictFormatPtr format;
+    CARD32 opacity;
+    Bool shadow;
+    Bool culled;
 } CompositXWindowRec, *CompositXWindowPtr;
 
 static DevPrivateKeyRec compositXScreenKey;
@@ -558,17 +562,105 @@ compositXWindowHasShadow(WindowPtr window)
         compositXNormalWindowType(client);
 }
 
+static BoxRec
+compositXClipBox(DrawablePtr target, int x1, int y1, int x2, int y2)
+{
+    return (BoxRec) {
+        min(max(x1, 0), target->width),
+        min(max(y1, 0), target->height),
+        min(max(x2, 0), target->width),
+        min(max(y2, 0), target->height),
+    };
+}
+
+/* Walk from top to bottom so coverage only contains higher opaque windows. */
+static void
+compositXFindOccludedWindows(ScreenPtr screen, DrawablePtr target)
+{
+    const CompositXShadowRec *shadow = &GetCompositXScreen(screen)->shadow;
+    Bool shadowsAvailable = compositXShadows && shadow->pictures[CompositXShadowCorner];
+    Bool trackCoverage = target->width <= INT16_MAX && target->height <= INT16_MAX;
+    RegionRec covered;
+
+    RegionNull(&covered);
+    for (WindowPtr window = screen->root->firstChild; window;
+         window = window->nextSib) {
+        if (!window->viewable || window->redirectDraw != RedirectDrawManual)
+            continue;
+
+        CompositXWindowPtr cw = GetCompositXWindow(window);
+
+        cw->format = PictureWindowFormat(window);
+        cw->opacity = compositXCardinal(window, compositXOpacity, UINT32_MAX);
+        cw->shadow = shadowsAvailable && cw->format && !cw->format->direct.alphaMask &&
+            cw->opacity == UINT32_MAX && compositXWindowHasShadow(window);
+        cw->culled = FALSE;
+
+        if (!trackCoverage || !cw->format || !cw->opacity)
+            continue;
+
+        PixmapPtr pixmap = (*screen->GetWindowPixmap) (window);
+        BoxRec bounds = compositXClipBox(target, pixmap->screen_x, pixmap->screen_y,
+                                         pixmap->screen_x + pixmap->drawable.width,
+                                         pixmap->screen_y + pixmap->drawable.height);
+        RegionRec content;
+        Bool contentCovered = TRUE;
+
+        if (bounds.x1 < bounds.x2 && bounds.y1 < bounds.y2)
+            RegionInit(&content, &bounds, 1);
+        else
+            RegionNull(&content);
+
+        if (wBoundingShape(window) &&
+            !RegionIntersect(&content, &content, &window->borderSize)) {
+            RegionUninit(&content);
+            continue;
+        }
+
+        BoxPtr rects = RegionRects(&content);
+
+        for (int i = 0; i < RegionNumRects(&content); i++) {
+            if (RegionContainsRect(&covered, &rects[i]) != rgnIN) {
+                contentCovered = FALSE;
+                break;
+            }
+        }
+
+        cw->culled = contentCovered;
+        if (contentCovered && cw->shadow) {
+            BoxPtr border = RegionExtents(&window->borderSize);
+            BoxRec footprint = compositXClipBox(target,
+                                                 border->x1 - COMPOSITX_SHADOW_RADIUS,
+                                                 border->y1 - COMPOSITX_SHADOW_RADIUS,
+                                                 border->x2 + COMPOSITX_SHADOW_RADIUS,
+                                                 border->y2 + COMPOSITX_SHADOW_RADIUS);
+
+            /* Use a bounding rectangle to cover the full reach of the shadow. */
+            cw->culled = footprint.x1 >= footprint.x2 || footprint.y1 >= footprint.y2 ||
+                RegionContainsRect(&covered, &footprint) == rgnIN;
+        }
+
+        if (!contentCovered && cw->opacity == UINT32_MAX &&
+            cw->format->type == PictTypeDirect && !cw->format->direct.alphaMask)
+            trackCoverage = RegionUnion(&covered, &covered, &content);
+
+        RegionUninit(&content);
+    }
+    RegionUninit(&covered);
+}
+
 static Bool
 compositXPaintWindow(WindowPtr window, PicturePtr frame)
 {
     ScreenPtr pScreen = window->drawable.pScreen;
-    PictFormatPtr format = PictureWindowFormat(window);
-    PixmapPtr pixmap = (*pScreen->GetWindowPixmap) (window);
+    CompositXWindowPtr cw = GetCompositXWindow(window);
+    PictFormatPtr format = cw->format;
+    CARD32 opacity = cw->opacity;
+    PixmapPtr pixmap;
     PicturePtr source, mask = NULL;
-    CARD32 opacity;
     int error;
 
-    if (!GetCompositXWindow(window)->damage) {
+    if (!cw->damage) {
         DamageReportLevel level = DamageReportNonEmpty;
         DamagePtr damage;
 
@@ -582,13 +674,13 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
             return FALSE;
 
         DamageRegister(&window->drawable, damage);
-        GetCompositXWindow(window)->damage = damage;
+        cw->damage = damage;
     }
 
-    opacity = compositXCardinal(window, compositXOpacity, UINT32_MAX);
-    if (!format || !opacity)
+    if (cw->culled || !format || !opacity)
         return TRUE;
 
+    pixmap = (*pScreen->GetWindowPixmap) (window);
     source = CreatePicture(None, &pixmap->drawable, format, 0, NULL,
                            serverClient, &error);
     if (!source)
@@ -604,15 +696,9 @@ compositXPaintWindow(WindowPtr window, PicturePtr frame)
         }
     }
 
-    if (compositXShadows && opacity == UINT32_MAX &&
-        !format->direct.alphaMask) {
-        const CompositXShadowRec *shadow = &GetCompositXScreen(pScreen)->shadow;
-
-        if (shadow->pictures[CompositXShadowCorner] &&
-            compositXWindowHasShadow(window))
-            compositXPaintShadow(shadow, RegionExtents(&window->borderSize),
-                                 frame);
-    }
+    if (cw->shadow)
+        compositXPaintShadow(&GetCompositXScreen(pScreen)->shadow,
+                             RegionExtents(&window->borderSize), frame);
 
     if (wBoundingShape(window))
         error = SetPictureClipRegion(frame, 0, 0, &window->borderSize);
@@ -892,6 +978,7 @@ compositXRepaint(ScreenPtr pScreen, WindowPtr overlay)
     if (!compositXPaintBackground(pScreen->root, frame->pDrawable))
         return FALSE;
 
+    compositXFindOccludedWindows(pScreen, target);
     for (WindowPtr window = pScreen->root->lastChild; window;
          window = window->prevSib) {
         if (window->viewable && window->redirectDraw == RedirectDrawManual &&

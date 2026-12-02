@@ -10,7 +10,6 @@
 #include "pixmapstr.h"
 #include "shadow.h"
 
-#define SHADOW_RADIUS 12
 #define SHADOW_ALPHA 0x6000
 
 void
@@ -27,7 +26,7 @@ compositXShadowFini(CompositXShadowRec *shadow)
 Bool
 compositXShadowInit(CompositXShadowRec *shadow)
 {
-    xFixed radius = IntToxFixed(SHADOW_RADIUS);
+    xFixed radius = IntToxFixed(COMPOSITX_SHADOW_RADIUS);
     xFixed stops[] = { 0, IntToxFixed(1) };
     xRenderColor colors[] = { { .alpha = SHADOW_ALPHA }, { 0 } };
     xPointFixed center = { 0, 0 };
@@ -64,8 +63,8 @@ compositXPaintShadow(const CompositXShadowRec *shadow, const BoxRec *bounds,
 {
     int x1 = bounds->x1, y1 = bounds->y1;
     int x2 = bounds->x2, y2 = bounds->y2;
-    int left = x1 - SHADOW_RADIUS, right = x2 + SHADOW_RADIUS;
-    int top = y1 - SHADOW_RADIUS, bottom = y2 + SHADOW_RADIUS;
+    int left = x1 - COMPOSITX_SHADOW_RADIUS, right = x2 + COMPOSITX_SHADOW_RADIUS;
+    int top = y1 - COMPOSITX_SHADOW_RADIUS, bottom = y2 + COMPOSITX_SHADOW_RADIUS;
     const struct {
         enum CompositXShadowPart part;
         int x1, y1, x2, y2;

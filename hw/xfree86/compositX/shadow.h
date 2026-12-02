@@ -8,6 +8,8 @@
 
 #include "picturestr.h"
 
+#define COMPOSITX_SHADOW_RADIUS 12
+
 enum CompositXShadowPart {
     CompositXShadowLeft,
     CompositXShadowRight,
