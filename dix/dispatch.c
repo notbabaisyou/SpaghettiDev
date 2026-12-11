@@ -243,6 +243,17 @@ UpdateCurrentTimeIf(void)
 #define SMART_SCHEDULE_DEFAULT_INTERVAL	5
 #define SMART_SCHEDULE_MAX_SLICE	15
 
+/* Request-count quantum: a turn also ends after this many requests,
+ * even if the time slice has not expired. Cheap requests (fills,
+ * no-ops) otherwise drain a whole client buffer inside one slice,
+ * so a newly-ready client waits for the full buffer. The quantum
+ * grows with the number of ready clients so that per-turn
+ * selection/polling overhead stays amortised when many clients are
+ * ready; the time slice still bounds expensive requests. */
+#define SMART_SCHEDULE_QUANTUM_MIN	24
+#define SMART_SCHEDULE_QUANTUM_MAX	96
+#define SMART_SCHEDULE_QUANTUM_PER_READY	2
+
 #ifdef HAVE_SETITIMER
 Bool SmartScheduleSignalEnable = TRUE;
 #endif
@@ -253,6 +264,7 @@ long SmartScheduleMaxSlice = SMART_SCHEDULE_MAX_SLICE;
 volatile long SmartScheduleTime;
 int SmartScheduleLatencyLimited = 0;
 static ClientPtr SmartLastClient;
+static int SmartScheduleQuantum = SMART_SCHEDULE_QUANTUM_MIN;
 static CARD32 SmartRecoveryTick[MAXCLIENTS];
 static int SmartLastIndex[SMART_MAX_PRIORITY - SMART_MIN_PRIORITY + 1];
 
@@ -408,6 +420,14 @@ SmartScheduleClient(void)
     else {
         SmartScheduleSlice = SmartScheduleInterval;
     }
+
+    /* Size the request quantum to the ready set: at least
+     * SMART_SCHEDULE_QUANTUM_MIN requests per turn, growing with
+     * the number of ready clients up to SMART_SCHEDULE_QUANTUM_MAX. */
+    SmartScheduleQuantum =
+        max(SMART_SCHEDULE_QUANTUM_MIN,
+            min(SMART_SCHEDULE_QUANTUM_MAX,
+                nready * SMART_SCHEDULE_QUANTUM_PER_READY));
     return best;
 }
 
@@ -487,6 +507,7 @@ Dispatch(void)
     long tick_mark;
     long used_ticks;
     long maxReqBytes;
+    int turn_reqs;
     ClientPtr client;
 
     nextFreeClientID = 1;
@@ -521,6 +542,7 @@ Dispatch(void)
             isItTimeToYield = FALSE;
 
             used_ticks = 0;
+            turn_reqs = 0;
             maxReqBytes = maxBigRequestSize << 2;
             while (!isItTimeToYield) {
                 if (InputCheckPending())
@@ -584,6 +606,21 @@ Dispatch(void)
                     SendErrorToClient(client, client->majorOp,
                                       client->minorOp,
                                       client->errorValue, result);
+                    break;
+                }
+
+                /* End the turn on the request quantum as well as on
+                 * the time slice, penalizing like slice expiry: a
+                 * client that consumed its whole quantum has had a
+                 * full share, and dropping its priority lets a
+                 * recovered or interactive client go next. The
+                 * existing priority recovery (SmartRecoveryTick) and
+                 * round-robin history (SmartLastIndex) are unchanged:
+                 * measured variants disabling, retuning, or replacing
+                 * them were all within noise under the quantum. */
+                if (++turn_reqs >= SmartScheduleQuantum) {
+                    if (client->smart_priority > SMART_MIN_PRIORITY)
+                        client->smart_priority--;
                     break;
                 }
 
