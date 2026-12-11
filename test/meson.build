@@ -19,7 +19,7 @@ xcb_shm_dep = dependency('xcb-shm', required: false)
 if xcb_dep.found() and get_option('xvfb') and host_machine.system() != 'windows'
     scheduler_bench = executable('scheduler-bench', 'scheduler-bench.c',
                                  dependencies: [xcb_dep, dependency('threads')])
-    foreach workload : ['idle', 'loaded', 'bursty']
+    foreach workload : ['idle', 'loaded', 'bursty', 'solo', 'many']
         benchmark('scheduler-' + workload, simple_xinit,
                   args: [scheduler_bench.full_path(), workload, '--',
                          xvfb_server.full_path(), '-noreset'],

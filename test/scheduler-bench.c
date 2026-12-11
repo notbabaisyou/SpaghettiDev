@@ -12,6 +12,11 @@
  * Probe slots skipped during a stall are reported both as measured
  * samples and as a slot-based p95 that counts each missed slot at
  * one probe interval (a lower bound for those slots).
+ *
+ * The "solo" (one worker) and "many" (32 workers) workloads are
+ * guardrail extensions, not scoring workloads: solo checks that
+ * sharing mechanisms do not tax a lone busy client, and many checks
+ * behaviour with many ready clients.
  */
 
 #include <inttypes.h>
@@ -25,6 +30,8 @@
 
 enum {
     worker_count = 4,
+    many_worker_count = 32,
+    max_workers = 32,
     batch_size = 128,
     probe_batch_size = 8,
     duration_ms = 3000,
@@ -171,13 +178,17 @@ compare_samples(const void *a, const void *b)
 int
 main(int argc, char **argv)
 {
-    struct worker workers[worker_count] = {0};
-    pthread_t threads[worker_count];
+    struct worker workers[max_workers] = {0};
+    pthread_t threads[max_workers];
     uint64_t samples[sample_count];
     xcb_connection_t *probe;
     bool bursty = argc == 2 && strcmp(argv[1], "bursty") == 0;
-    bool loaded = bursty || (argc == 2 && strcmp(argv[1], "loaded") == 0);
-    int count = loaded ? worker_count : 0;
+    bool solo = argc == 2 && strcmp(argv[1], "solo") == 0;
+    bool many = argc == 2 && strcmp(argv[1], "many") == 0;
+    bool loaded = bursty || solo || many ||
+                  (argc == 2 && strcmp(argv[1], "loaded") == 0);
+    int count = solo ? 1 : many ? many_worker_count :
+                loaded ? worker_count : 0;
     int started = 0;
     int measured = 0;
     int status = EXIT_FAILURE;
@@ -185,7 +196,7 @@ main(int argc, char **argv)
     double sum_squares = 0;
 
     if (argc != 2 || (!loaded && strcmp(argv[1], "idle") != 0)) {
-        fprintf(stderr, "usage: %s idle|loaded|bursty\n", argv[0]);
+        fprintf(stderr, "usage: %s idle|loaded|bursty|solo|many\n", argv[0]);
         return EXIT_FAILURE;
     }
     probe = xcb_connect(NULL, NULL);
